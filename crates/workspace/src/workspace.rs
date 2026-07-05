@@ -4543,8 +4543,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let pane = self.first_unlocked_pane(cx).clone();
         self.add_item(
-            self.active_pane.clone(),
+            pane,
             item,
             destination_index,
             false,
@@ -4656,12 +4657,8 @@ impl Workspace {
         cx: &mut App,
     ) -> Task<anyhow::Result<Box<dyn ItemHandle>>> {
         let pane = pane.unwrap_or_else(|| {
-            self.last_active_center_pane.clone().unwrap_or_else(|| {
-                self.panes
-                    .first()
-                    .expect("There must be an active pane")
-                    .downgrade()
-            })
+            self.first_unlocked_pane(cx)
+                .downgrade()
         });
 
         let project_path = path.into();
@@ -5681,6 +5678,14 @@ impl Workspace {
                 cx.notify();
             }
             pane::Event::ItemPinned | pane::Event::ItemUnpinned => {}
+            pane::Event::LockChanged => {
+                if pane.read(cx).is_locked() {
+                    let unlocked_count = self.panes.iter().filter(|p| !p.read(cx).is_locked()).count();
+                    if unlocked_count == 0 {
+                        pane.update(cx, |pane, cx| pane.toggle_lock(window, cx));
+                    }
+                }
+            }
         }
 
         if serialize_workspace {
@@ -5826,6 +5831,13 @@ impl Workspace {
 
     pub fn active_pane(&self) -> &Entity<Pane> {
         &self.active_pane
+    }
+
+    pub fn first_unlocked_pane(&self, cx: &App) -> &Entity<Pane> {
+        self.panes
+            .iter()
+            .find(|p| !p.read(cx).is_locked())
+            .unwrap_or_else(|| self.active_pane())
     }
 
     pub fn focused_pane(&self, window: &Window, cx: &App) -> Entity<Pane> {
@@ -15378,6 +15390,48 @@ mod tests {
         let item_count_c = pane_c.read_with(cx, |pane, _| pane.items_len());
         assert_eq!(item_count_b, 0, "Pinned item in pane B should be closed");
         assert_eq!(item_count_c, 0, "Unpinned item in pane C should be closed");
+    }
+
+    #[gpui::test]
+    async fn test_add_item_to_active_pane_skips_locked_panes(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+
+        let first_pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let second_pane = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.split_pane(first_pane.clone(), SplitDirection::Right, window, cx)
+        });
+
+        first_pane.update_in(cx, |pane, window, cx| pane.toggle_lock(window, cx));
+
+        let item = cx.new(TestItem::new);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(item.clone()), None, true, window, cx);
+        });
+
+        assert_eq!(first_pane.read_with(cx, |pane, _| pane.items_len()), 0);
+        assert_eq!(second_pane.read_with(cx, |pane, _| pane.items_len()), 1);
+        let active_pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        assert_eq!(active_pane, second_pane);
+    }
+
+    #[gpui::test]
+    async fn test_workspace_keeps_one_pane_unlocked(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        pane.update_in(cx, |pane, window, cx| pane.toggle_lock(window, cx));
+
+        assert!(!pane.read_with(cx, |pane, _| pane.is_locked()));
     }
 
     mod register_project_item_tests {
